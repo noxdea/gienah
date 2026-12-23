@@ -44,6 +44,22 @@ RSpec.describe Gienah do
           .to raise_error(Gienah::ProtocolError, /unknown capability/)
       end
     end
+
+    it "keeps commas in strings and accepts a byte order mark" do
+      Dir.mktmpdir do |directory|
+        folder = File.join(directory, "[work]")
+        Dir.mkdir(folder)
+        File.binwrite(File.join(folder, "plugin.json"), "\uFEFF" + <<~JSON)
+          {"id": "example", "name": "a, ] \u65e5\u672c", "version": "1", "api_version": 1, "entry": "main.rb", "activation": ["x" , ],}
+        JSON
+        found = Gienah::Host.new(api_version: 1).discover(folder)
+        expect(found.map(&:name)).to eq(["a, ] \u65e5\u672c"])
+      end
+    end
+
+    it "rejects an entry that leaves the plugin directory with backslashes" do
+      expect { manifest("entry" => "..\\other.rb") }.to raise_error(Gienah::ProtocolError, /entry/)
+    end
   end
 
   describe Gienah::Host do

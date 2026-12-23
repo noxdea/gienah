@@ -17,7 +17,7 @@ module Gienah
         path = File.expand_path(path.to_s)
         raise ArgumentError, "manifest does not exist" unless File.file?(path)
 
-        from_hash(JSON.parse(strip_jsonc(File.binread(path))), root: File.dirname(path))
+        from_hash(JSON.parse(strip_jsonc(File.binread(path).delete_prefix("\xEF\xBB\xBF".b))), root: File.dirname(path))
       rescue JSON::ParserError => error
         raise ProtocolError, "invalid manifest JSON: #{error.message}"
       end
@@ -31,7 +31,7 @@ module Gienah
         version = text(value["version"], "version")
         api_version = positive_integer(value["api_version"], "api_version")
         entry = text(value["entry"], "entry")
-        raise ProtocolError, "entry must be relative" if Pathname.new(entry).absolute? || entry.split(File::SEPARATOR).include?("..")
+        raise ProtocolError, "entry must be relative" if Pathname.new(entry).absolute? || entry.split(%r{[/\\]}).include?("..")
 
         activation = array(value.fetch("activation", []), "activation").map { |item| text(item, "activation") }
         capabilities = array(value.fetch("capabilities", []), "capabilities").map do |item|
@@ -123,11 +123,14 @@ module Gienah
             index += 1 while index + 1 < source.length && source[index, 2] != "*/"
             index += 1
           else
+            last = output.rindex(/\S/) if char == "}" || char == "]"
+            output.slice!(last..) if last && output[last] == ","
+            last = nil
             output << char
           end
           index += 1
         end
-        output.gsub(/,\s*([}\]])/, '\1')
+        output
       end
     end
   end

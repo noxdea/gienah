@@ -42,7 +42,7 @@ module Gienah
         candidates = if File.file?(path)
           [path]
         else
-          Dir[File.join(path, "**", "plugin.{json,jsonc}")]
+          Dir.glob("**/plugin.{json,jsonc}", base: path).map { |name| File.join(path, name) }
         end
         candidates.sort.map { |manifest| Manifest.load(manifest) }
       end
