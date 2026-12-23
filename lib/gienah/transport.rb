@@ -2,13 +2,17 @@
 
 module Gienah
   class Transport
+    MAX_QUEUED_BYTES = 4 * Protocol::MAX_MESSAGE
+    STDERR_TAIL_BYTES = 4_096
+    private_constant :MAX_QUEUED_BYTES, :STDERR_TAIL_BYTES
+
     attr_reader :pid
 
     def self.windows?
       /mswin|mingw/.match?(RbConfig::CONFIG.fetch("host_os"))
     end
 
-    def self.open(command, cwd: nil, env: {}, policy: nil, &receive)
+    def self.open(command, cwd: nil, env: {}, policy: nil, max_size: Protocol::MAX_MESSAGE, &receive)
       raise ArgumentError, "receiver required" unless receive
       raise ArgumentError, "command must be a nonempty Array" unless command.is_a?(Array) && !command.empty?
 
@@ -26,7 +30,7 @@ module Gienah
         Process.spawn(env, *command, **options)
       end
       [input_read, output_write, error_write].each(&:close)
-      new(input_write, output_read, error_read, pid, receive)
+      new(input_write, output_read, error_read, pid, receive, max_size: max_size)
     rescue Exception
       [input_read, input_write, output_read, output_write, error_read, error_write].compact.each do |io|
         io.close unless io.closed?
@@ -36,31 +40,38 @@ module Gienah
       raise
     end
 
-    def initialize(input, output, error, pid, receive)
+    def initialize(input, output, error, pid, receive, max_size: Protocol::MAX_MESSAGE)
       @input = input
       @output = output
       @error = error
       @pid = pid
       @receive = receive
-      @write_lock = Mutex.new
+      @max_size = max_size
+      @lock = Mutex.new
+      @reap_lock = Mutex.new
+      @queue = Thread::Queue.new
+      @queued_bytes = 0
+      @stderr_tail = +"".b
       @closed = false
-      @reader = Thread.new { read_loop }
-      @reader.report_on_exception = false
-      @stderr_reader = Thread.new { drain_stderr }
-      @stderr_reader.report_on_exception = false
+      @stderr_reader = start_thread { drain_stderr }
+      @writer = start_thread { write_loop }
+      @reader = start_thread { read_loop }
     end
 
+    # Queue a message without waiting for the plugin, which may be busy or stuck and leave its input unread.
     def write(message, max_size: Protocol::MAX_MESSAGE)
       frame = Protocol.frame(message, max_size: max_size)
-      @write_lock.synchronize do
+      @lock.synchronize do
         raise Error, "transport is closed" if closed?
+        if @queued_bytes.positive? && @queued_bytes + frame.bytesize > MAX_QUEUED_BYTES
+          raise Error, "plugin is not reading its input"
+        end
 
-        @input.write(frame)
-        @input.flush
+        frame = write_now(frame) if @queued_bytes.zero?
+        @queued_bytes += frame.bytesize
+        @queue << frame unless frame.empty?
       end
       nil
-    rescue IOError, Errno::EPIPE => error
-      raise Error, "transport write failed: #{error.message}"
     end
 
     def alive?
@@ -68,56 +79,99 @@ module Gienah
     end
 
     def close(grace: 0.5)
-      @closed = true
+      @lock.synchronize do
+        @closed = true
+        @queue.close
+      end
+      stop_thread(@writer, grace)
       @input.close unless @input.closed?
-      joined = @reader == Thread.current || @reader.join(grace)
-      unless joined
-        terminate("TERM")
-        joined = @reader.join(grace)
-      end
-      unless joined
-        terminate("KILL")
-        @reader.join
-      end
+      stop_thread(@reader, grace)
       @stderr_reader.join(grace) unless @stderr_reader == Thread.current
       [@output, @error].each { |io| io.close unless io.closed? }
-      if @pid && process_alive?
-        terminate("TERM")
-        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + grace
-        until Process.waitpid(@pid, Process::WNOHANG)
-          break if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+      return true if @pid.nil? || reap(0)
 
-          sleep(0.01)
-        end
-        if process_alive?
-          terminate("KILL")
-          Process.wait(@pid)
-        end
+      terminate("TERM")
+      unless reap(grace)
+        terminate("KILL")
+        reap(nil)
       end
       true
-    rescue IOError, Errno::ECHILD
+    rescue IOError
       true
     end
 
     private
 
-    def read_loop
-      loop do
-        message = Protocol.read(@output)
-        break unless message
+    def start_thread(&block)
+      Thread.new(&block).tap { |thread| thread.report_on_exception = false }
+    end
 
+    # A descendant can keep the pipe open after the plugin is gone, so the last wait is bounded too.
+    def stop_thread(thread, grace)
+      return if thread == Thread.current || thread.join(grace)
+
+      %w[TERM KILL].each do |signal|
+        terminate(signal)
+        break if thread.join(grace)
+      end
+    end
+
+    # Write what the pipe accepts and return the rest. Windows pipes have no nonblocking writes.
+    def write_now(frame)
+      return frame if windows?
+
+      written = @input.write_nonblock(frame, exception: false)
+      written == :wait_writable ? frame : frame.byteslice(written..)
+    rescue IOError, SystemCallError
+      frame # the writer thread meets the same error and reports it
+    end
+
+    def write_loop
+      while (frame = @queue.pop)
+        @input.write(frame)
+        @input.flush
+        @lock.synchronize { @queued_bytes -= frame.bytesize }
+      end
+    rescue IOError, SystemCallError => error
+      # The reader knows why a plugin exited, so let it report first.
+      @reader.join(0.5)
+      fail_once(Error.new("transport write failed: #{error.message}"))
+    end
+
+    def read_loop
+      while (message = Protocol.read(@output, max_size: @max_size))
         @receive.call(message, nil)
       end
-      @receive.call(nil, Error.new("transport closed")) unless @closed
+      fail_once(exit_error)
     rescue StandardError => error
-      @receive.call(nil, error) unless @closed
-    ensure
-      @closed = true
+      fail_once(error)
+    end
+
+    def fail_once(error)
+      first = @lock.synchronize { !@closed && (@closed = true) }
+      @receive.call(nil, error) if first
+    end
+
+    def exit_error
+      status = reap(0.5) unless @pid.nil?
+      reason = if status.nil? || status == :unknown
+        "plugin closed its output"
+      elsif status.signaled?
+        "plugin was killed by signal #{status.termsig}"
+      else
+        "plugin exited with status #{status.exitstatus}"
+      end
+      @stderr_reader.join(0.2)
+      tail = @lock.synchronize { @stderr_tail.dup }.force_encoding(Encoding::UTF_8).scrub
+      # Indented lines are the rest of a backtrace. Hosts show the message, so keep it to one plain line.
+      detail = tail.lines.grep(/\A\S/).last.to_s.gsub(/[[:cntrl:]]/, "")[0, 500]
+      Error.new(["transport closed", reason, detail].reject(&:empty?).join(": "))
     end
 
     def drain_stderr
-      while @error.read(8_192)
-        break if @closed
+      loop do
+        chunk = @error.readpartial(8_192)
+        @lock.synchronize { @stderr_tail = (@stderr_tail + chunk).byteslice(-STDERR_TAIL_BYTES..) || @stderr_tail + chunk }
       end
     rescue IOError
       nil
@@ -128,16 +182,29 @@ module Gienah
     end
 
     def process_alive?
-      Process.kill(0, @pid)
-      true
-    rescue Errno::ESRCH, Errno::ECHILD
-      false
-    rescue Errno::EPERM
-      true
+      reap(0).nil?
+    end
+
+    # Collect the exit status within the time limit. Without a limit, wait until the process exits.
+    def reap(limit)
+      deadline = limit && Process.clock_gettime(Process::CLOCK_MONOTONIC) + limit
+      loop do
+        status = @reap_lock.synchronize do
+          @status ||= begin
+            Process.waitpid2(@pid, Process::WNOHANG)&.last
+          rescue Errno::ECHILD
+            :unknown # another part of the host already collected it
+          end
+        end
+        return status if status
+        return if deadline && Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+
+        sleep(0.005)
+      end
     end
 
     def terminate(signal)
-      Process.kill(windows? ? "KILL" : signal, @pid)
+      @reap_lock.synchronize { Process.kill(windows? ? "KILL" : signal, @pid) unless @pid.nil? || @status }
     rescue Errno::ESRCH, Errno::ECHILD
       nil
     end

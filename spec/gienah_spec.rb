@@ -105,6 +105,121 @@ RSpec.describe Gienah do
     end
   end
 
+  describe "a plugin process" do
+    around do |example|
+      Dir.mktmpdir { |directory| @directory = directory; example.run }
+    end
+
+    after { @host&.shutdown }
+
+    attr_reader :errors
+
+    def start(code, limits: {}, **options, &configure)
+      File.write(File.join(@directory, "main.rb"), "require \"gienah\"\n#{code}\nGienah::Plugin.run\n")
+      plugin = Gienah::Manifest.from_hash(manifest("entry" => "main.rb", "limits" => limits).to_h, root: @directory)
+      @errors = Queue.new
+      @host = Gienah::Host.new(api_version: 1, **{sandbox: false}.merge(options))
+      @host.on_error { |error, _instance| errors << error.message }
+      configure&.call(@host)
+      @host.add(plugin)
+      @host.activate("example", reason: "onStartup")
+    end
+
+    def eventually(limit = 20)
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + limit
+      until (value = yield)
+        raise "condition was not met within #{limit} seconds" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+
+        sleep(0.01)
+      end
+      value
+    end
+
+    it "times out and shuts down while a stuck plugin leaves large requests unread" do
+      instance = start('Gienah::Plugin.export("hang") { sleep }')
+      instance.call("hang", timeout: 30)
+      finished = Thread.new do
+        begin
+          instance.call("echo", {"text" => "x" * 1_000_000}, timeout: 0.2).await
+        rescue Gienah::Timeout => error
+          @host.shutdown
+          error
+        end
+      end
+      expect(finished.join(20)&.value).to be_a(Gienah::Timeout)
+    end
+
+    it "refuses more input than a plugin that does not read may queue" do
+      instance = start('Gienah::Plugin.export("hang") { sleep }')
+      instance.call("hang", timeout: 30)
+      calls = Array.new(6) { instance.call("echo", {"text" => "x" * 4_000_000}, timeout: 30) }
+      expect { calls.last.await(timeout: 5) }.to raise_error(Gienah::Error, /not reading its input/)
+    end
+
+    it "collects the process and its pipes after each crash" do
+      instance = start('Gienah::Plugin.export("die") { exit!(1) }', restart: {attempts: 10, backoff: [0]})
+      open_files = -> { GC.start; ObjectSpace.each_object(IO).count { |io| !io.closed? } }
+      before = open_files.call
+      pids = Array.new(3) do
+        pid = instance.instance_variable_get(:@transport).pid
+        expect { instance.call("die", timeout: 10).await }.to raise_error(Gienah::Error)
+        eventually { instance.state == :ready }
+        pid
+      end
+      pids.each { |pid| expect { Process.wait(pid) }.to raise_error(Errno::ECHILD) }
+      expect(open_files.call).to be <= before
+    end
+
+    it "retries a restart that times out" do
+      instance = start(<<~RUBY, limits: {"startup_timeout_ms" => 4_000}, restart: {attempts: 5, backoff: [0]})
+        path = File.join(__dir__, "starts")
+        starts = File.exist?(path) ? File.read(path).to_i : 0
+        File.write(path, starts + 1)
+        sleep if starts == 1
+        Gienah::Plugin.export("die") { exit!(1) }
+        Gienah::Plugin.export("echo") { |params| params["value"] }
+      RUBY
+      expect { instance.call("die", timeout: 10).await }.to raise_error(Gienah::Error)
+      eventually { instance.state == :ready }
+      expect(instance.call("echo", {"value" => 1}, timeout: 10).await).to eq(1)
+    end
+
+    it "disables a crashing plugin and starts it again after the host adds it back" do
+      instance = start('Gienah::Plugin.export("die") { exit!(1) }', restart: {attempts: 1, backoff: [0]})
+      2.times do
+        eventually { instance.state == :ready }
+        expect { instance.call("die", timeout: 10).await }.to raise_error(Gienah::Error)
+      end
+      eventually { @host.disabled?("example") }
+      expect { @host.activate("example", reason: "onStartup") }.to raise_error(Gienah::LifecycleError, /disabled/)
+      @host.add(instance.manifest)
+      expect(@host.activate("example", reason: "onStartup").state).to eq(:ready)
+    end
+
+    it "reports the exit status and standard error of a plugin that cannot start" do
+      expect { start('$stderr.puts "no config"; exit!(3)') }
+        .to raise_error(Gienah::Error, /exited with status 3: no config/)
+    end
+
+    it "forgets a request that timed out" do
+      instance = start('Gienah::Plugin.export("slow") { sleep(0.3); "done" }', limits: {"max_concurrent_requests" => 1})
+      expect { instance.call("slow", timeout: 0.05).await }.to raise_error(Gienah::Timeout)
+      expect(instance.call("slow", timeout: 10).await).to eq("done")
+    end
+
+    it "does not count a requested stop as a crash" do
+      start(<<~RUBY)
+        handle = Gienah::Plugin.method(:handle_request)
+        Gienah::Plugin.define_singleton_method(:handle_request) do |message|
+          message["method"] == "shutdown" ? exit!(0) : handle.call(message)
+        end
+      RUBY
+      @host.deactivate("example")
+      expect(@host.activate("example", reason: "onStartup").state).to eq(:ready)
+      expect(errors).to be_empty
+    end
+  end
+
   describe Gienah::Future do
     it "supports callbacks and cancellation" do
       cancelled = []

@@ -57,23 +57,25 @@ module Gienah
       @lock.synchronize do
         @manifests[manifest.id] = manifest
         @disabled.delete(manifest.id)
+        @restart_history.delete(manifest.id)
       end
       @contribution_handlers.each { |handler| handler.call(manifest.id, manifest.contributes) }
       manifest
     end
 
     def activate(id, reason:)
-      manifest = @lock.synchronize { @manifests.fetch(id.to_s) { raise ArgumentError, "unknown plugin: #{id}" } }
-      raise LifecycleError, "plugin #{id} is disabled" if @lock.synchronize { @disabled.key?(id.to_s) }
-      return @instances[id.to_s] if @instances.key?(id.to_s)
-      return nil unless activation_matches?(manifest.activation, reason.to_s)
+      instance = @lock.synchronize do
+        manifest = @manifests.fetch(id.to_s) { raise ArgumentError, "unknown plugin: #{id}" }
+        raise LifecycleError, "plugin #{id} is disabled" if @disabled.key?(manifest.id)
+        return @instances[manifest.id] if @instances.key?(manifest.id)
+        return nil unless activation_matches?(manifest.activation, reason.to_s)
 
-      instance = Instance.new(self, manifest)
-      @lock.synchronize { @instances[manifest.id] = instance }
+        @instances[manifest.id] = Instance.new(self, manifest)
+      end
       begin
         instance.start
       rescue StandardError
-        @lock.synchronize { @instances.delete(manifest.id) }
+        @lock.synchronize { @instances.delete(instance.id) if @instances[instance.id].equal?(instance) }
         raise
       end
       instance
@@ -151,37 +153,7 @@ module Gienah
 
     def instance_failed(instance, error)
       report_error(error, instance)
-      config = DEFAULT_RESTART.merge(@restart.transform_keys(&:to_sym))
-      attempts = config.fetch(:attempts).to_i
-      return if attempts <= 0 || @shutting_down
-      now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      history = @lock.synchronize do
-        next unless @instances[instance.id].equal?(instance)
-
-        @restart_history[instance.id].reject! { |started| now - started >= config.fetch(:window).to_f }
-        if @restart_history[instance.id].length < attempts
-          @restart_history[instance.id] << now
-        else
-          nil
-        end
-      end
-      unless history
-        @lock.synchronize { @disabled[instance.id] = true }
-        report_error(LifecycleError.new("plugin #{instance.id} disabled after repeated failures"), instance)
-        return
-      end
-
-      index = history.length - 1
-      backoff = Array(config.fetch(:backoff))
-      delay = backoff[index] || backoff.last || 0
-      Thread.new do
-        sleep(delay.to_f) if delay.to_f.positive?
-        next unless @lock.synchronize { !@shutting_down && @instances[instance.id].equal?(instance) && instance.state == :failed }
-
-        instance.restart
-      rescue StandardError => restart_error
-        report_error(restart_error, instance)
-      end
+      schedule_restart(instance)
     end
 
     def transport_for(instance, &receive)
@@ -193,7 +165,8 @@ module Gienah
         raise Error, "plugin entry does not exist: #{entry}" unless File.file?(entry)
         command = [RbConfig.ruby, "-I", File.expand_path("..", __dir__), entry]
         policy = @sandbox && Sandbox.available? ? Sandbox.policy_for(instance.manifest.capabilities, root: instance.manifest.root) : nil
-        Transport.open(command, cwd: instance.manifest.root, env: {}, policy: policy, &receive)
+        Transport.open(command, cwd: instance.manifest.root, env: {}, policy: policy,
+          max_size: [instance.max_message_size, Protocol::MAX_MESSAGE].min, &receive)
       end
     end
 
@@ -203,6 +176,53 @@ module Gienah
     end
 
     private
+
+    def schedule_restart(instance)
+      config = DEFAULT_RESTART.merge(@restart.transform_keys(&:to_sym))
+      attempts = config.fetch(:attempts).to_i
+      return if @shutting_down
+      now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      disabled = false
+      history = @lock.synchronize do
+        return unless @instances[instance.id].equal?(instance)
+
+        @restart_history[instance.id].reject! { |started| now - started >= config.fetch(:window).to_f }
+        next @restart_history[instance.id] << now if @restart_history[instance.id].length < attempts
+
+        # A failed instance cannot serve calls. Forgetting it lets a later activation start a new one.
+        @instances.delete(instance.id)
+        disabled = @disabled[instance.id] = true if attempts.positive?
+        nil
+      end
+      unless history
+        return unless disabled
+
+        report_error(LifecycleError.new("plugin #{instance.id} disabled after repeated failures"), instance)
+        return
+      end
+
+      index = history.length - 1
+      backoff = Array(config.fetch(:backoff))
+      delay = backoff[index] || backoff.last || 0
+      Thread.new do
+        sleep(delay.to_f) if delay.to_f.positive?
+        next unless instance.state == :failed && current?(instance)
+
+        begin
+          instance.restart
+        rescue StandardError
+          schedule_restart(instance) # Instance#start reported the error
+        else
+          instance.shutdown unless current?(instance)
+        end
+      rescue StandardError => restart_error
+        report_error(restart_error, instance)
+      end
+    end
+
+    def current?(instance)
+      @lock.synchronize { !@shutting_down && @instances[instance.id].equal?(instance) }
+    end
 
     def activation_matches?(patterns, reason)
       patterns.empty? || patterns.any? do |pattern|
@@ -223,6 +243,8 @@ module Gienah
       @state = :inactive
       @lock = Mutex.new
       @pending = {}
+      @deadlines = {}
+      @deadline_added = ConditionVariable.new
       @next_id = 0
     end
 
@@ -233,7 +255,8 @@ module Gienah
       response = request("initialize", {
         "api_version" => @host.api_version,
         "capabilities" => @manifest.capabilities,
-        "host" => {"name" => "gienah", "version" => Gienah::VERSION}
+        "host" => {"name" => "gienah", "version" => Gienah::VERSION},
+        "max_message_bytes" => max_message_size
       }, timeout: startup_timeout).await(timeout: startup_timeout)
       raise LifecycleError, "plugin initialization failed" unless response.is_a?(Hash)
 
@@ -241,7 +264,7 @@ module Gienah
       notify("initialized", {"api_version" => @host.api_version})
       self
     rescue StandardError => error
-      @lock.synchronize { @state = :failed }
+      @lock.synchronize { @state = :failed unless @state == :inactive }
       @host.report_error(error, self)
       close_transport
       raise
@@ -254,7 +277,8 @@ module Gienah
 
     def notify(method, params = {})
       ensure_ready!
-      @transport.write(Protocol.notification(method, params), max_size: max_message_size)
+      transport = @transport or raise Error, "transport is closed"
+      transport.write(Protocol.notification(method, params), max_size: max_message_size)
       nil
     end
 
@@ -289,6 +313,10 @@ module Gienah
       start
     end
 
+    def max_message_size
+      @manifest.limits.fetch("max_message_bytes", Protocol::MAX_MESSAGE)
+    end
+
     def shutdown
       current = @lock.synchronize { @state }
       return if current == :inactive
@@ -314,39 +342,61 @@ module Gienah
       future = Future.new(id, on_cancel: ->(request_id) {
         @transport&.write(Protocol.notification("$/cancel", {"id" => request_id}), max_size: max_message_size)
       })
-      @lock.synchronize { @pending[id] = future }
+      future.then { @lock.synchronize { @pending.delete(id); @deadlines.delete(id) } }
       deadline = timeout || @host.request_timeout(@manifest)
       unless deadline.is_a?(Numeric) && deadline.finite? && deadline.positive?
-        @lock.synchronize { @pending.delete(id) }
         raise ArgumentError, "timeout must be finite and positive"
       end
-      timer = Thread.new do
-        sleep(deadline)
-        next if future.done?
-
-        begin
-          @transport&.write(Protocol.notification("$/cancel", {"id" => id}), max_size: max_message_size)
-        rescue StandardError
-          nil
-        end
-        future.fulfill(error: Timeout.new("request #{id} timed out"))
+      @lock.synchronize do
+        @pending[id] = future
+        @deadlines[id] = Process.clock_gettime(Process::CLOCK_MONOTONIC) + deadline
+        @watcher ||= Thread.new { watch_deadlines }
+        @deadline_added.signal if @wake_at.nil? || @deadlines[id] < @wake_at
       end
-      timer.report_on_exception = false
-      future.then { |_value, _error| timer.kill if timer.alive? && timer != Thread.current }
       begin
-        @transport.write(Protocol.request(id, method, params), max_size: max_message_size)
+        transport = @transport or raise Error, "transport is closed"
+        transport.write(Protocol.request(id, method, params), max_size: max_message_size)
       rescue StandardError => error
-        @lock.synchronize { @pending.delete(id) }
         future.fulfill(error: error)
       end
       future
     end
 
+    # One thread serves every request, because a thread per request dominates the cost of a short call.
+    def watch_deadlines
+      @lock.synchronize do
+        until @pending.empty? && %i[inactive failed].include?(@state)
+          now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          @deadlines.select { |_id, at| at <= now }.each_key do |id|
+            @deadlines.delete(id)
+            future = @pending[id]
+            Thread.new { expire(future) } # callbacks may block or start other requests
+          end
+          @wake_at = @deadlines.each_value.min
+          @deadline_added.wait(@lock, @wake_at && [@wake_at - now, 0.001].max)
+        end
+        @watcher = @wake_at = nil
+      end
+    end
+
+    def expire(future)
+      future.fulfill(error: Timeout.new("request #{future.id} timed out"))
+      @transport&.write(Protocol.notification("$/cancel", {"id" => future.id}), max_size: max_message_size)
+    rescue StandardError => error
+      @host.report_error(error, self)
+    end
+
     def receive(message, error)
       if error
-        @lock.synchronize { @state = :failed unless %i[inactive stopping].include?(@state) }
+        previous = @lock.synchronize do
+          @state.tap { @state = :failed unless %i[inactive stopping].include?(@state) }
+        end
         fail_pending(error)
-        @host.instance_failed(self, error)
+        # #start handles a failure before the plugin is ready, and an expected exit is no failure.
+        if previous == :ready
+          close_transport
+          @host.instance_failed(self, error)
+        end
         return
       end
       return unless message
@@ -357,14 +407,23 @@ module Gienah
           @host.dispatch_notification(self, message)
           nil
         end
-        @transport.write(response, max_size: max_message_size) if response
+        respond(response) if response
       else
-        future = @lock.synchronize { @pending.delete(message["id"]) }
+        future = @lock.synchronize { @pending[message["id"]] }
         return unless future
         message.key?("error") ? future.fulfill(error: Error.new(message["error"]["message"].to_s)) : future.fulfill(message["result"])
       end
     rescue StandardError => dispatch_error
       @host.report_error(dispatch_error, self)
+    end
+
+    def respond(response)
+      @transport&.write(response, max_size: max_message_size)
+    rescue ProtocolError => error
+      # The plugin is waiting for this id, so an unsendable result still needs an answer.
+      @host.report_error(error, self)
+      @transport&.write(Protocol.response(response["id"], error: {"code" => -32_603, "message" => error.message}),
+        max_size: max_message_size)
     end
 
     def ensure_ready!
@@ -379,17 +438,14 @@ module Gienah
     end
 
     def fail_pending(error)
-      futures = @lock.synchronize { pending, @pending = @pending.values, {}; pending }
+      futures = @lock.synchronize { @pending.values }
       futures.each { |future| future.fulfill(error: error) }
+      @lock.synchronize { @deadline_added.signal }
     end
 
     def close_transport
-      @transport&.close
-      @transport = nil
-    end
-
-    def max_message_size
-      @manifest.limits.fetch("max_message_bytes", Protocol::MAX_MESSAGE)
+      transport, @transport = @transport, nil
+      transport&.close
     end
   end
 end
