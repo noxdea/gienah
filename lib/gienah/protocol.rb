@@ -12,7 +12,7 @@ module Gienah
       raise ProtocolError, "message exceeds #{max_size} bytes" unless body.bytesize.between?(1, max_size)
 
       "Content-Length: #{body.bytesize}\r\n\r\n".b + body
-    rescue JSON::GeneratorError => error
+    rescue JSON::JSONError, EncodingError => error
       raise ProtocolError, "invalid JSON: #{error.message}"
     end
 

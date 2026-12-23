@@ -47,10 +47,17 @@ module Gienah
 
     def run(input: $stdin, output: $stdout)
       @input = input
-      @output = output
+      # Anything else written to standard output would corrupt the protocol, so send it to standard error.
+      if output.equal?(STDOUT)
+        protocol = STDOUT.dup
+        STDOUT.reopen(STDERR)
+        STDOUT.sync = true
+      end
+      @output = protocol || output
       @input.binmode if @input.respond_to?(:binmode)
       @output.binmode if @output.respond_to?(:binmode)
       @running = true
+      @stopped = false
       loop do
         message = Protocol.read(@input)
         break unless message
@@ -61,12 +68,14 @@ module Gienah
       nil
     ensure
       @running = false
+      STDOUT.reopen(protocol) if protocol
     end
 
     def reset!
       @exports = {}
       @listeners = Hash.new { |hash, key| hash[key] = [] }
       @capabilities = []
+      @max_size = nil
       @sequence = 0
       @running = false
       nil
@@ -89,18 +98,24 @@ module Gienah
     end
 
     def write(message)
-      @output.write(Protocol.frame(message))
+      @output.write(Protocol.frame(message, max_size: @max_size || Protocol::MAX_MESSAGE))
       @output.flush
     end
 
     def dispatch(message)
       if message.key?("method")
         if message.key?("id")
-          write(handle_request(message))
+          respond(handle_request(message))
         else
           handle_notification(message)
         end
       end
+    end
+
+    def respond(response)
+      write(response)
+    rescue ProtocolError => error
+      write(Protocol.response(response["id"], error: {"code" => -32_603, "message" => error.message}))
     end
 
     def handle_request(message)
@@ -109,6 +124,7 @@ module Gienah
       case method
       when "initialize"
         @capabilities = Array(params["capabilities"]).map(&:to_s).freeze
+        @max_size = params["max_message_bytes"]
         Protocol.response(message["id"], result: {"api_version" => params["api_version"]})
       when "shutdown"
         @stopped = true
@@ -126,7 +142,11 @@ module Gienah
     end
 
     def handle_notification(message)
-      listeners.fetch(message["method"], []).each { |listener| listener.call(message.fetch("params", {})) }
+      listeners.fetch(message["method"], []).each do |listener|
+        listener.call(message.fetch("params", {}))
+      rescue StandardError => error
+        warn("#{message["method"]} listener failed: #{error.class}: #{error.message}")
+      end
     end
 
     def response_value(message)

@@ -135,6 +135,11 @@ RSpec.describe Gienah do
       value
     end
 
+    it "runs with the operating system sandbox where there is one" do
+      instance = start('Gienah::Plugin.export("ok") { 1 }', limits: {"startup_timeout_ms" => 20_000}, sandbox: true)
+      expect(instance.call("ok", timeout: 10).await).to eq(1)
+    end
+
     it "times out and shuts down while a stuck plugin leaves large requests unread" do
       instance = start('Gienah::Plugin.export("hang") { sleep }')
       instance.call("hang", timeout: 30)
@@ -205,6 +210,27 @@ RSpec.describe Gienah do
       instance = start('Gienah::Plugin.export("slow") { sleep(0.3); "done" }', limits: {"max_concurrent_requests" => 1})
       expect { instance.call("slow", timeout: 0.05).await }.to raise_error(Gienah::Timeout)
       expect(instance.call("slow", timeout: 10).await).to eq("done")
+    end
+
+    it "answers a request whose result cannot be sent" do
+      instance = start(<<~RUBY, limits: {"max_message_bytes" => 10_000}) { |host| host.expose("bad") { Float::NAN } }
+        Gienah::Plugin.export("nan") { Float::NAN }
+        Gienah::Plugin.export("deep") { 200.times.inject([]) { |value, _| [value] } }
+        Gienah::Plugin.export("large") { "x" * 20_000 }
+        Gienah::Plugin.export("ask") { Gienah::Plugin.call("bad") }
+        Gienah::Plugin.export("ok") { 1 }
+      RUBY
+      %w[nan deep ask].each do |name|
+        expect { instance.call(name, timeout: 10).await }.to raise_error(Gienah::Error, /invalid JSON/)
+      end
+      expect { instance.call("large", timeout: 10).await }.to raise_error(Gienah::Error, /exceeds 10000 bytes/)
+      expect(instance.call("ok", timeout: 10).await).to eq(1)
+    end
+
+    it "survives a listener that raises" do
+      instance = start('Gienah::Plugin.on("event") { raise "boom" }; Gienah::Plugin.export("ok") { 1 }')
+      instance.notify("event")
+      expect(instance.call("ok", timeout: 10).await).to eq(1)
     end
 
     it "does not count a requested stop as a crash" do

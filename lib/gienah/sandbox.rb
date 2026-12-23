@@ -29,7 +29,9 @@ module Gienah
           exec = true
         end
       end
-      Saiph::Policy.new((reads + [root]).uniq, writes.uniq, network, exec, ENV.keys)
+      # The plugin also loads this library, which can live outside the paths that Saiph always allows.
+      library = File.expand_path("..", __dir__)
+      Saiph::Policy.new((reads + [root, library]).uniq, writes.uniq, network, exec, ENV.keys)
     end
 
     def available?
