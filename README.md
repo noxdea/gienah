@@ -125,7 +125,7 @@ Unknown capabilities are rejected while loading the manifest.
 |---|---|
 | `buffer.read`, `workspace.read`, `ui.command` | Built-in host capabilities |
 | `fs.read:<path>`, `fs.write:<path>` | Filesystem paths or globs |
-| `net:<host-pattern>` | Network hosts |
+| `net:<host-pattern>` | Network hosts. The host's methods check the pattern. The OS sandbox allows or denies the network as a whole |
 | `process.exec`, `exec` | Process execution |
 
 ## Lifecycle
@@ -134,9 +134,39 @@ Unknown capabilities are rejected while loading the manifest.
 2. `Host#activate` starts a plugin only when its activation reason matches.
 3. Host and plugin exchange an initialization handshake with the API version and granted capabilities.
 4. Calls return a `Gienah::Future`; deadlines and cancellation keep requests bounded.
-5. Failed plugins restart with bounded backoff and are disabled after repeated crashes.
+5. Failed plugins restart with bounded backoff and are disabled after repeated crashes. `Host#add` enables a disabled plugin again.
 
 Call `Host#shutdown` to stop every active plugin cleanly.
+
+## Limits
+
+A manifest can set these values under `limits`:
+
+| Limit | Default | Effect |
+|---|---|---|
+| `startup_timeout_ms` | 5000 | Time allowed for the handshake |
+| `request_timeout_ms` | 2000 | Time allowed for a call without its own `timeout:` |
+| `max_message_bytes` | 4194304 | Largest message in either direction. Messages from a plugin never exceed the default |
+| `max_concurrent_requests` | none | `Instance#call` raises `Gienah::Error` while this many calls are in flight |
+| `memory_mb` | none | Accepted but not enforced |
+
+A plugin that stops reading cannot block the host. Calls fail once 16 MiB wait
+to be sent to it.
+
+## Plugin output
+
+While `Gienah::Plugin.run` is active, everything a plugin or its child processes
+print goes to standard error, because standard output carries the protocol. Read
+it from the host:
+
+```ruby
+host.on_stderr { |text, plugin| warn "[#{plugin.id}] #{text}" }
+host.on_error { |error, plugin| warn "#{plugin&.id}: #{error.message}" }
+```
+
+When a plugin exits unexpectedly, the error includes its exit status and the
+last message it wrote. Text printed before `Gienah::Plugin.run` still reaches
+standard output and breaks the protocol, so print it with `warn`.
 
 ## Development
 

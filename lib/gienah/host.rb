@@ -21,6 +21,7 @@ module Gienah
       @definitions = {}
       @contribution_handlers = []
       @error_handlers = []
+      @stderr_handlers = []
       @lock = Mutex.new
       @restart_history = Hash.new { |hash, key| hash[key] = [] }
       @disabled = {}
@@ -108,6 +109,14 @@ module Gienah
       self
     end
 
+    # Receive what plugins write to standard error, including output they print while serving a request.
+    def on_stderr(&block)
+      raise ArgumentError, "callback required" unless block
+
+      @stderr_handlers << block
+      self
+    end
+
     def shutdown
       @shutting_down = true
       instances.each(&:shutdown)
@@ -165,8 +174,9 @@ module Gienah
         raise Error, "plugin entry does not exist: #{entry}" unless File.file?(entry)
         command = [RbConfig.ruby, "-I", File.expand_path("..", __dir__), entry]
         policy = @sandbox && Sandbox.available? ? Sandbox.policy_for(instance.manifest.capabilities, root: instance.manifest.root) : nil
+        on_stderr = ->(text) { @stderr_handlers.each { |handler| handler.call(text, instance) } }
         Transport.open(command, cwd: instance.manifest.root, env: {}, policy: policy,
-          max_size: [instance.max_message_size, Protocol::MAX_MESSAGE].min, &receive)
+          max_size: [instance.max_message_size, Protocol::MAX_MESSAGE].min, on_stderr: on_stderr, &receive)
       end
     end
 
@@ -272,7 +282,7 @@ module Gienah
 
     def call(method, params = {}, timeout: nil)
       ensure_ready!
-      request(method, params, timeout: timeout)
+      request(method, params, timeout: timeout, limit: @manifest.limits["max_concurrent_requests"])
     end
 
     def notify(method, params = {})
@@ -334,7 +344,7 @@ module Gienah
 
     private
 
-    def request(method, params, timeout: nil)
+    def request(method, params, timeout: nil, limit: nil)
       id = @lock.synchronize do
         @next_id += 1
         @next_id
@@ -348,6 +358,8 @@ module Gienah
         raise ArgumentError, "timeout must be finite and positive"
       end
       @lock.synchronize do
+        raise Error, "plugin #{@id} already has #{limit} requests in flight" if limit && @pending.length >= limit
+
         @pending[id] = future
         @deadlines[id] = Process.clock_gettime(Process::CLOCK_MONOTONIC) + deadline
         @watcher ||= Thread.new { watch_deadlines }

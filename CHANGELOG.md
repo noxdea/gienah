@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add `Host#on_stderr` to receive what plugins print.
+- Enforce the `max_concurrent_requests` limit, and apply `max_message_bytes` to messages from the plugin.
 - Report the exit status and last error message of a plugin that exits unexpectedly.
 - Keep the host responsive when a plugin stops reading its input.
 - Let sandboxed plugins read the Gienah library, so they start when it is installed outside Ruby's own directories.

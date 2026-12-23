@@ -12,7 +12,7 @@ module Gienah
       /mswin|mingw/.match?(RbConfig::CONFIG.fetch("host_os"))
     end
 
-    def self.open(command, cwd: nil, env: {}, policy: nil, max_size: Protocol::MAX_MESSAGE, &receive)
+    def self.open(command, cwd: nil, env: {}, policy: nil, max_size: Protocol::MAX_MESSAGE, on_stderr: nil, &receive)
       raise ArgumentError, "receiver required" unless receive
       raise ArgumentError, "command must be a nonempty Array" unless command.is_a?(Array) && !command.empty?
 
@@ -30,7 +30,7 @@ module Gienah
         Process.spawn(env, *command, **options)
       end
       [input_read, output_write, error_write].each(&:close)
-      new(input_write, output_read, error_read, pid, receive, max_size: max_size)
+      new(input_write, output_read, error_read, pid, receive, max_size: max_size, on_stderr: on_stderr)
     rescue Exception
       [input_read, input_write, output_read, output_write, error_read, error_write].compact.each do |io|
         io.close unless io.closed?
@@ -40,13 +40,14 @@ module Gienah
       raise
     end
 
-    def initialize(input, output, error, pid, receive, max_size: Protocol::MAX_MESSAGE)
+    def initialize(input, output, error, pid, receive, max_size: Protocol::MAX_MESSAGE, on_stderr: nil)
       @input = input
       @output = output
       @error = error
       @pid = pid
       @receive = receive
       @max_size = max_size
+      @on_stderr = on_stderr
       @lock = Mutex.new
       @reap_lock = Mutex.new
       @queue = Thread::Queue.new
@@ -172,6 +173,11 @@ module Gienah
       loop do
         chunk = @error.readpartial(8_192)
         @lock.synchronize { @stderr_tail = (@stderr_tail + chunk).byteslice(-STDERR_TAIL_BYTES..) || @stderr_tail + chunk }
+        begin
+          @on_stderr&.call(chunk.force_encoding(Encoding::UTF_8).scrub)
+        rescue StandardError
+          nil
+        end
       end
     rescue IOError
       nil

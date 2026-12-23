@@ -212,6 +212,24 @@ RSpec.describe Gienah do
       expect(instance.call("slow", timeout: 10).await).to eq("done")
     end
 
+    it "limits the requests in flight" do
+      instance = start('Gienah::Plugin.export("slow") { sleep(0.3); "done" }', limits: {"max_concurrent_requests" => 2})
+      calls = Array.new(2) { instance.call("slow", timeout: 10) }
+      expect { instance.call("slow") }.to raise_error(Gienah::Error, /2 requests in flight/)
+      expect(calls.map(&:await)).to eq(%w[done done])
+      expect(instance.call("slow", timeout: 10).await).to eq("done")
+    end
+
+    it "sends printed output to the host instead of the protocol" do
+      output = Queue.new
+      instance = start('Gienah::Plugin.export("print") { puts "debug"; system(RbConfig.ruby, "-e", "puts :child"); 1 }') do |host|
+        host.on_stderr { |text, plugin| output << [plugin.id, text] }
+      end
+      expect(instance.call("print", timeout: 20).await).to eq(1)
+      text = +""
+      eventually { text << output.pop.last until output.empty?; text.include?("debug") && text.include?("child") }
+    end
+
     it "answers a request whose result cannot be sent" do
       instance = start(<<~RUBY, limits: {"max_message_bytes" => 10_000}) { |host| host.expose("bad") { Float::NAN } }
         Gienah::Plugin.export("nan") { Float::NAN }
