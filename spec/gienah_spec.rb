@@ -75,6 +75,22 @@ RSpec.describe Gienah do
       host.shutdown
     end
 
+    it "discovers the usable plugins next to broken ones" do
+      Dir.mktmpdir do |directory|
+        write = ->(name, text) { FileUtils.mkdir_p(File.join(directory, name)); File.write(File.join(directory, name, "plugin.json"), text) }
+        valid = {"id" => "good", "name" => "Good", "version" => "1", "api_version" => 1, "entry" => "main.rb"}
+        write.call("a", "{broken")
+        write.call("b", JSON.generate(valid.merge("id" => "old", "api_version" => 9)))
+        write.call("c", JSON.generate(valid))
+        host = described_class.new(api_version: 1)
+        expect { host.discover(directory) }.to raise_error(Gienah::ProtocolError, %r{a/plugin.json: invalid manifest})
+        errors = []
+        host.on_error { |error, instance| errors << [error.message, instance] }
+        expect(host.discover(directory).map(&:id)).to eq(["good"])
+        expect(errors).to match([[%r{a/plugin.json: invalid}, nil], [%r{b/plugin.json: unsupported plugin api version 9}, nil]])
+      end
+    end
+
     it "denies an exposed method without its capability" do
       fake = Gienah::Testing::FakePlugin.new
       host = described_class.new(api_version: 1, sandbox: false,
@@ -114,11 +130,11 @@ RSpec.describe Gienah do
 
     attr_reader :errors
 
-    def start(code, limits: {}, **options, &configure)
+    def start(code, limits: {}, host_limits: {}, **options, &configure)
       File.write(File.join(@directory, "main.rb"), "require \"gienah\"\n#{code}\nGienah::Plugin.run\n")
       plugin = Gienah::Manifest.from_hash(manifest("entry" => "main.rb", "limits" => limits).to_h, root: @directory)
       @errors = Queue.new
-      @host = Gienah::Host.new(api_version: 1, **{sandbox: false}.merge(options))
+      @host = Gienah::Host.new(api_version: 1, limits: host_limits, **{sandbox: false}.merge(options))
       @host.on_error { |error, _instance| errors << error.message }
       configure&.call(@host)
       @host.add(plugin)
@@ -218,6 +234,18 @@ RSpec.describe Gienah do
       expect { instance.call("slow") }.to raise_error(Gienah::Error, /2 requests in flight/)
       expect(calls.map(&:await)).to eq(%w[done done])
       expect(instance.call("slow", timeout: 10).await).to eq("done")
+    end
+
+    it "kills a plugin that uses more memory than its limit" do
+      skip "no memory limit on Windows" if Gienah::Transport.windows?
+
+      code = 'Gienah::Plugin.export("ok") { 1 }; Gienah::Plugin.export("grow") { $data = "x" * 200_000_000; sleep }'
+      instance = start(code, limits: {"memory_mb" => 1_000}, host_limits: {memory_mb: 150}, restart: {attempts: 5, backoff: [0]})
+      sleep(1.2)
+      expect(instance.call("ok", timeout: 10).await).to eq(1)
+      expect { instance.call("grow", timeout: 30).await }.to raise_error(Gienah::Error, /memory, more than its limit of 150 MB/)
+      eventually { instance.state == :ready }
+      expect(instance.call("ok", timeout: 10).await).to eq(1)
     end
 
     it "sends printed output to the host instead of the protocol" do

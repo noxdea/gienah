@@ -130,7 +130,7 @@ Unknown capabilities are rejected while loading the manifest.
 
 ## Lifecycle
 
-1. `Host#discover` loads manifests and their contributions.
+1. `Host#discover` loads manifests and their contributions. It reports an unusable manifest to `Host#on_error` and goes on, or raises when there is no such callback.
 2. `Host#activate` starts a plugin only when its activation reason matches.
 3. Host and plugin exchange an initialization handshake with the API version and granted capabilities.
 4. Calls return a `Gienah::Future`; deadlines and cancellation keep requests bounded.
@@ -148,7 +148,10 @@ A manifest can set these values under `limits`:
 | `request_timeout_ms` | 2000 | Time allowed for a call without its own `timeout:` |
 | `max_message_bytes` | 4194304 | Largest message in either direction. Messages from a plugin never exceed the default |
 | `max_concurrent_requests` | none | `Instance#call` raises `Gienah::Error` while this many calls are in flight |
-| `memory_mb` | none | Accepted but not enforced |
+| `memory_mb` | none | The plugin is killed, which counts as a crash, when it uses more memory. Checked twice a second on Linux and macOS. Child processes are not counted |
+
+`Gienah::Host.new(limits: {memory_mb: 512})` sets a memory limit for every
+plugin, which a manifest can only lower.
 
 A plugin that stops reading cannot block the host. Calls fail once 16 MiB wait
 to be sent to it.

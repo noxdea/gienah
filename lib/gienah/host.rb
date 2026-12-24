@@ -45,16 +45,19 @@ module Gienah
         else
           Dir.glob("**/plugin.{json,jsonc}", base: path).map { |name| File.join(path, name) }
         end
-        candidates.sort.map { |manifest| Manifest.load(manifest) }
+        candidates.sort.map { |manifest| load_manifest(manifest) }
       end
-      manifests.each { |manifest| add(manifest) }
-      manifests
+      # Without a handler for the errors, one unusable plugin stops the discovery before any is added.
+      raise manifests.grep(Error).first if @error_handlers.empty? && manifests.grep(Error).any?
+
+      manifests.filter_map do |manifest|
+        manifest.is_a?(Error) ? (report_error(manifest); nil) : add(manifest)
+      end
     end
 
     def add(manifest)
       raise ArgumentError, "expected Gienah::Manifest" unless manifest.is_a?(Manifest)
-      raise LifecycleError, "unsupported plugin api version #{manifest.api_version}" unless manifest.api_version == @api_version
-
+      check_api_version(manifest)
       @lock.synchronize do
         @manifests[manifest.id] = manifest
         @disabled.delete(manifest.id)
@@ -176,7 +179,8 @@ module Gienah
         policy = @sandbox && Sandbox.available? ? Sandbox.policy_for(instance.manifest.capabilities, root: instance.manifest.root) : nil
         on_stderr = ->(text) { @stderr_handlers.each { |handler| handler.call(text, instance) } }
         Transport.open(command, cwd: instance.manifest.root, env: {}, policy: policy,
-          max_size: [instance.max_message_size, Protocol::MAX_MESSAGE].min, on_stderr: on_stderr, &receive)
+          max_size: [instance.max_message_size, Protocol::MAX_MESSAGE].min,
+          memory_mb: memory_limit(instance.manifest), on_stderr: on_stderr, &receive)
       end
     end
 
@@ -185,7 +189,24 @@ module Gienah
       value.to_f / 1_000
     end
 
+    # The host's limit applies to every plugin. A manifest can only lower it.
+    def memory_limit(manifest)
+      [manifest.limits["memory_mb"], @limits[:memory_mb]].compact.min
+    end
+
     private
+
+    def load_manifest(path)
+      Manifest.load(path).tap { |manifest| check_api_version(manifest) }
+    rescue Error => error
+      error.class.new("#{path}: #{error.message}")
+    end
+
+    def check_api_version(manifest)
+      return if manifest.api_version == @api_version
+
+      raise LifecycleError, "unsupported plugin api version #{manifest.api_version}"
+    end
 
     def schedule_restart(instance)
       config = DEFAULT_RESTART.merge(@restart.transform_keys(&:to_sym))

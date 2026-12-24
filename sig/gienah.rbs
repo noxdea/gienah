@@ -63,7 +63,7 @@ module Gienah
 
   class Transport
     attr_reader pid: Integer
-    def self.open: (Array[String] command, ?cwd: String?, ?env: Hash[String, String], ?policy: untyped, ?max_size: Numeric, ?on_stderr: (^(String) -> untyped)?) { (Hash[String, untyped]?, Exception?) -> untyped } -> Transport
+    def self.open: (Array[String] command, ?cwd: String?, ?env: Hash[String, String], ?policy: untyped, ?max_size: Numeric, ?memory_mb: Numeric?, ?on_stderr: (^(String) -> untyped)?) { (Hash[String, untyped]?, Exception?) -> untyped } -> Transport
     def write: (Hash[String, untyped] message, ?max_size: Integer) -> nil
     def alive?: () -> bool
     def close: (?grace: Numeric) -> bool

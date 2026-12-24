@@ -4,7 +4,8 @@ module Gienah
   class Transport
     MAX_QUEUED_BYTES = 4 * Protocol::MAX_MESSAGE
     STDERR_TAIL_BYTES = 4_096
-    private_constant :MAX_QUEUED_BYTES, :STDERR_TAIL_BYTES
+    MEMORY_CHECK_INTERVAL = 0.5
+    private_constant :MAX_QUEUED_BYTES, :STDERR_TAIL_BYTES, :MEMORY_CHECK_INTERVAL
 
     attr_reader :pid
 
@@ -12,7 +13,7 @@ module Gienah
       /mswin|mingw/.match?(RbConfig::CONFIG.fetch("host_os"))
     end
 
-    def self.open(command, cwd: nil, env: {}, policy: nil, max_size: Protocol::MAX_MESSAGE, on_stderr: nil, &receive)
+    def self.open(command, cwd: nil, env: {}, policy: nil, max_size: Protocol::MAX_MESSAGE, memory_mb: nil, on_stderr: nil, &receive)
       raise ArgumentError, "receiver required" unless receive
       raise ArgumentError, "command must be a nonempty Array" unless command.is_a?(Array) && !command.empty?
 
@@ -30,7 +31,7 @@ module Gienah
         Process.spawn(env, *command, **options)
       end
       [input_read, output_write, error_write].each(&:close)
-      new(input_write, output_read, error_read, pid, receive, max_size: max_size, on_stderr: on_stderr)
+      new(input_write, output_read, error_read, pid, receive, max_size: max_size, memory_mb: memory_mb, on_stderr: on_stderr)
     rescue Exception
       [input_read, input_write, output_read, output_write, error_read, error_write].compact.each do |io|
         io.close unless io.closed?
@@ -40,7 +41,7 @@ module Gienah
       raise
     end
 
-    def initialize(input, output, error, pid, receive, max_size: Protocol::MAX_MESSAGE, on_stderr: nil)
+    def initialize(input, output, error, pid, receive, max_size: Protocol::MAX_MESSAGE, memory_mb: nil, on_stderr: nil)
       @input = input
       @output = output
       @error = error
@@ -57,6 +58,7 @@ module Gienah
       @stderr_reader = start_thread { drain_stderr }
       @writer = start_thread { write_loop }
       @reader = start_thread { read_loop }
+      start_thread { watch_memory(memory_mb) } if memory_mb && pid && !windows?
     end
 
     # Queue a message without waiting for the plugin, which may be busy or stuck and leave its input unread.
@@ -150,7 +152,31 @@ module Gienah
 
     def fail_once(error)
       first = @lock.synchronize { !@closed && (@closed = true) }
-      @receive.call(nil, error) if first
+      return unless first
+
+      yield if block_given?
+      @receive.call(nil, error)
+    end
+
+    # The operating system's own limits count reserved address space, or are ignored on macOS, so measure what is in use.
+    def watch_memory(limit)
+      until closed?
+        used = resident_kilobytes / 1_024.0
+        if used > limit
+          error = Error.new("plugin used #{used.round} MB of memory, more than its limit of #{limit} MB")
+          return fail_once(error) { terminate("KILL") }
+        end
+        sleep(MEMORY_CHECK_INTERVAL)
+      end
+    end
+
+    def resident_kilobytes
+      status = "/proc/#{@pid}/status"
+      return File.read(status)[/^VmRSS:\s+(\d+)/, 1].to_i if File.exist?(status)
+
+      IO.popen(["ps", "-o", "rss=", "-p", @pid.to_s], err: File::NULL, &:read).to_i
+    rescue SystemCallError
+      0 # the plugin just exited, or the measurement is unavailable
     end
 
     def exit_error
