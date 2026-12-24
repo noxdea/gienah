@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.1 - 2026-12-24
 
 - Add `Host#on_stderr` to receive what plugins print.
 - Enforce the `max_concurrent_requests` limit, and apply `max_message_bytes` to messages from the plugin.
