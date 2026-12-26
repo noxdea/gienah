@@ -127,6 +127,10 @@ Unknown capabilities are rejected while loading the manifest.
 | `fs.read:<path>`, `fs.write:<path>` | Filesystem paths or globs |
 | `net:<host-pattern>` | Network hosts. The host's methods check the pattern. The OS sandbox allows or denies the network as a whole |
 | `process.exec`, `exec` | Process execution |
+| `env:<name>` | One environment variable of the host, such as `env:GITHUB_TOKEN` |
+
+A plugin receives only the common environment variables, such as `PATH`, `HOME`,
+and `LANG`, and those it declares. `Host.new(sandbox: false)` passes on all of them.
 
 ## Lifecycle
 

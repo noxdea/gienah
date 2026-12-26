@@ -57,6 +57,7 @@ module Gienah
   module Sandbox
     def self.dangerous?: (Array[String] capabilities) -> bool
     def self.policy_for: (Array[String] capabilities, root: String) -> untyped
+    def self.environment_names: (Array[String] capabilities) -> Array[String]
     def self.available?: () -> bool
     def self.ensure_safe!: (Array[String] capabilities) -> void
   end

@@ -130,9 +130,9 @@ RSpec.describe Gienah do
 
     attr_reader :errors
 
-    def start(code, limits: {}, host_limits: {}, **options, &configure)
+    def start(code, limits: {}, host_limits: {}, capabilities: [], **options, &configure)
       File.write(File.join(@directory, "main.rb"), "require \"gienah\"\n#{code}\nGienah::Plugin.run\n")
-      plugin = Gienah::Manifest.from_hash(manifest("entry" => "main.rb", "limits" => limits).to_h, root: @directory)
+      plugin = Gienah::Manifest.from_hash(manifest("entry" => "main.rb", "limits" => limits, "capabilities" => capabilities).to_h, root: @directory)
       @errors = Queue.new
       @host = Gienah::Host.new(api_version: 1, limits: host_limits, **{sandbox: false}.merge(options))
       @host.on_error { |error, _instance| errors << error.message }
@@ -154,6 +154,18 @@ RSpec.describe Gienah do
     it "runs with the operating system sandbox where there is one" do
       instance = start('Gienah::Plugin.export("ok") { 1 }', limits: {"startup_timeout_ms" => 20_000}, sandbox: true)
       expect(instance.call("ok", timeout: 10).await).to eq(1)
+    end
+
+    [true, false].each do |available|
+      it "hides undeclared environment variables #{available ? "with" : "without"} an operating system sandbox" do
+        ENV["GIENAH_SECRET"], ENV["GIENAH_DECLARED"] = "secret", "declared"
+        allow(Gienah::Sandbox).to receive(:available?).and_return(false) unless available
+        code = 'Gienah::Plugin.export("env") { ENV.values_at("GIENAH_SECRET", "GIENAH_DECLARED", "RUBYOPT") + [ENV.key?("PATH")] }'
+        instance = start(code, capabilities: ["env:GIENAH_DECLARED"], limits: {"startup_timeout_ms" => 20_000}, sandbox: true)
+        expect(instance.call("env", timeout: 10).await).to eq([nil, "declared", nil, true])
+      ensure
+        %w[GIENAH_SECRET GIENAH_DECLARED].each { |name| ENV.delete(name) }
+      end
     end
 
     it "times out and shuts down while a stuck plugin leaves large requests unread" do
