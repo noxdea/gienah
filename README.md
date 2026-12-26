@@ -124,9 +124,9 @@ Unknown capabilities are rejected while loading the manifest.
 | Capability form | Scope |
 |---|---|
 | `buffer.read`, `workspace.read`, `ui.command` | Built-in host capabilities |
-| `fs.read:<path>`, `fs.write:<path>` | Filesystem paths or globs |
+| `fs.read:<path>`, `fs.write:<path>` | A file or a directory, relative to the plugin directory. A pattern such as `logs/*.txt` grants the whole directory above its first wildcard, which `fs.write` creates |
 | `net:<host-pattern>` | Network hosts. The host's methods check the pattern. The OS sandbox allows or denies the network as a whole |
-| `process.exec`, `exec` | Process execution |
+| `process.exec`, `exec` | Process execution. The OS sandbox lets the plugin itself start Ruby and the programs that it declares, as in `fs.read:/bin/echo` |
 | `env:<name>` | One environment variable of the host, such as `env:GITHUB_TOKEN` |
 
 A plugin receives only the common environment variables, such as `PATH`, `HOME`,

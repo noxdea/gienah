@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require "fileutils"
+
 module Gienah
   module Sandbox
     # What Ruby and common tools need. Others can hold secrets, or options such as RUBYOPT that load
@@ -27,9 +29,10 @@ module Gienah
       Array(capabilities).each do |capability|
         case capability
         when /\Afs\.read:(.+)/
-          reads << path_for(Regexp.last_match(1), root)
+          path = path_for(Regexp.last_match(1), root)
+          reads << path if File.exist?(path)
         when /\Afs\.write:(.+)/
-          writes << path_for(Regexp.last_match(1), root)
+          writes << writable_path(Regexp.last_match(1), root)
         when /\Anet:/
           network = true
         when "exec", "process.exec"
@@ -57,14 +60,36 @@ module Gienah
       raise Error, "OS sandbox is unavailable for dangerous capabilities" if dangerous?(capabilities) && !available?
     end
 
+    # The OS grants whole directories, so a pattern stands for the directory above its first wildcard.
     def path_for(pattern, root)
-      pattern = pattern.sub("${workspaceFolder}", root)
-      return root if pattern.include?("*") && !pattern.start_with?("/")
+      parts = pattern.sub("${workspaceFolder}") { root }.split("/", -1)
+      path = File.expand_path(parts.take_while { |part| !part.match?(/[*?\[]/) }.push("").join("/"), root)
+      # A plugin could ship a link in place of a directory that sounds harmless.
+      if inside?(path, root) && !inside?(resolve(path), File.realpath(root))
+        raise Error, "#{pattern} leads out of the plugin directory through a link"
+      end
 
-      path = pattern.start_with?("/") ? pattern : File.join(root, pattern)
-      wildcard = path.index(/[*?\[]/)
-      File.expand_path(wildcard ? path[0...wildcard].sub(%r{[/\\]\z}, "") : path)
+      path
     end
-    private_class_method :path_for
+
+    def inside?(path, root) = path == root || path.start_with?("#{root}/")
+
+    # The real path, also of a path whose last parts do not exist yet.
+    def resolve(path)
+      File.exist?(path) || File.symlink?(path) ? File.realpath(path) : File.join(resolve(File.dirname(path)), File.basename(path))
+    rescue Errno::ENOENT
+      raise Error, "broken link: #{path}"
+    end
+
+    def writable_path(pattern, root)
+      path = path_for(pattern, root)
+      FileUtils.mkdir_p(path) if pattern.match?(/[*?\[]/)
+      raise Error, "fs.write path does not exist, declare its directory as in fs.write:logs/**: #{path}" unless File.exist?(path)
+
+      path
+    rescue SystemCallError => error
+      raise Error, "fs.write directory cannot be created: #{error.message}"
+    end
+    private_class_method :path_for, :inside?, :resolve, :writable_path
   end
 end
