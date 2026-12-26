@@ -69,7 +69,7 @@ module Gienah
 
       def validate_capability(value)
         return if EXACT_CAPABILITIES.include?(value)
-        return if value.match?(/\A(?:fs\.read|fs\.write|net):.+\z/)
+        return if value.match?(/\A(?:fs\.read|fs\.write|net|env):.+\z/)
 
         raise ProtocolError, "unknown capability: #{value}"
       end

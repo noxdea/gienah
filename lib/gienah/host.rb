@@ -177,8 +177,10 @@ module Gienah
         raise Error, "plugin entry does not exist: #{entry}" unless File.file?(entry)
         command = [RbConfig.ruby, "-I", File.expand_path("..", __dir__), entry]
         policy = @sandbox && Sandbox.available? ? Sandbox.policy_for(instance.manifest.capabilities, root: instance.manifest.root) : nil
+        # Without an OS sandbox the plugin would inherit every variable.
+        hidden = @sandbox && !policy ? ENV.keys - Sandbox.environment_names(instance.manifest.capabilities) : []
         on_stderr = ->(text) { @stderr_handlers.each { |handler| handler.call(text, instance) } }
-        Transport.open(command, cwd: instance.manifest.root, env: {}, policy: policy,
+        Transport.open(command, cwd: instance.manifest.root, env: hidden.to_h { |name| [name, nil] }, policy: policy,
           max_size: [instance.max_message_size, Protocol::MAX_MESSAGE].min,
           memory_mb: memory_limit(instance.manifest), on_stderr: on_stderr, &receive)
       end
