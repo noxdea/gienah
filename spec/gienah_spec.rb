@@ -156,6 +156,38 @@ RSpec.describe Gienah do
       expect(instance.call("ok", timeout: 10).await).to eq(1)
     end
 
+    describe "file capabilities" do
+      def paths(*capabilities)
+        policy = Gienah::Sandbox.policy_for(capabilities, root: @directory)
+        [policy.read_paths, policy.write_paths].map do |list|
+          list.filter_map { |path| path.delete_prefix(@directory) if path.start_with?(@directory) }
+        end
+      end
+
+      it "grants only the directory above the first wildcard, and creates it to write" do
+        expect(paths("fs.write:out/**").last).to eq(["/out"])
+        expect(paths("fs.write:${workspaceFolder}/logs/a*.txt").last).to eq(["/logs"])
+        expect(paths("fs.write:deep/*/x").last).to eq(["/deep"])
+        expect(Dir.children(@directory)).to contain_exactly("out", "logs", "deep")
+      end
+
+      it "refuses a link that leads out of the plugin directory" do
+        skip "links need privileges on Windows" if Gem.win_platform?
+        Dir.mktmpdir do |outside|
+          File.symlink(outside, File.join(@directory, "out"))
+          %w[fs.write:out/** fs.write:out/new/** fs.read:out].each do |capability|
+            expect { paths(capability) }.to raise_error(Gienah::Error, /leads out of the plugin directory/)
+          end
+          expect(Dir.children(outside)).to be_empty
+        end
+      end
+
+      it "ignores a missing path to read and explains a missing file to write" do
+        expect(paths("fs.read:gone.txt", "fs.read:gone/**").first).to eq([""])
+        expect { paths("fs.write:gone.txt") }.to raise_error(Gienah::Error, /does not exist/)
+      end
+    end
+
     [true, false].each do |available|
       it "hides undeclared environment variables #{available ? "with" : "without"} an operating system sandbox" do
         ENV["GIENAH_SECRET"], ENV["GIENAH_DECLARED"] = "secret", "declared"

@@ -3,6 +3,8 @@
 ## Unreleased
 
 - Security: Pass plugins only the common environment variables, such as `PATH`, `HOME`, and `LANG`. They received all of the host's, including its access tokens. A plugin that needs another one declares it with the new `env:<name>` capability.
+- Security: Grant `fs.write:out/**` and other relative patterns only the directory they name. They allowed a plugin to write its whole directory, including the manifest with its capabilities. Refuse a link in the plugin directory that leads out of it.
+- Create the directory of an `fs.write` pattern, and ignore an `fs.read` path that does not exist. Either kept the plugin from starting.
 - Start sandboxed plugins when the host runs under `bundle exec`, whose `RUBYOPT` made them read a `Gemfile` they may not.
 - Enforce `memory_mb` on Linux and macOS, and accept `limits: {memory_mb: 512}` in `Host.new` for all plugins.
 - Load the remaining plugins when `Host#discover` finds an unusable manifest and `Host#on_error` is set, and name the file in the error.
