@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.2 - 2026-12-28
 
 - Security: Pass plugins only the common environment variables, such as `PATH`, `HOME`, and `LANG`. They received all of the host's, including its access tokens. A plugin that needs another one declares it with the new `env:<name>` capability.
 - Security: Grant `fs.write:out/**` and other relative patterns only the directory they name. They allowed a plugin to write its whole directory, including the manifest with its capabilities. Refuse a link in the plugin directory that leads out of it.
