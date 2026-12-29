@@ -25,13 +25,14 @@ module Gienah
 
       id = next_id
       write(Protocol.request(id, method, params))
-      loop do
+      # A request that is served in the meantime can call the host too, and read the answer to this call.
+      until @responses.key?(id)
         message = Protocol.read(@input)
         raise Error, "host closed the connection" unless message
-        return response_value(message) if message["id"] == id && !message.key?("method")
 
-        dispatch(message)
+        message.key?("method") ? dispatch(message) : @responses[message["id"]] = message
       end
+      response_value(@responses.delete(id))
     end
 
     def notify(method, params = {})
@@ -77,6 +78,7 @@ module Gienah
       @capabilities = []
       @max_size = nil
       @sequence = 0
+      @responses = {}
       @running = false
       nil
     end

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Keep the answer to `Gienah::Plugin.call` when it arrives while the plugin serves a request that calls the host too. The first call waited forever.
+- Pass notifications from the host to `Testing::FakePlugin#on_notification`. They were answered as unknown requests.
+
 ## 0.1.2 - 2026-12-28
 
 - Security: Pass plugins only the common environment variables, such as `PATH`, `HOME`, and `LANG`. They received all of the host's, including its access tokens. A plugin that needs another one declares it with the new `env:<name>` capability.

@@ -28,6 +28,11 @@ module Gienah
       def dispatch(message)
         method = message["method"]
         params = message.fetch("params", {})
+        unless message.key?("id")
+          notify(method, params)
+          return
+        end
+
         case method
         when "initialize"
           @capabilities = Array(params["capabilities"]).map(&:to_s)
